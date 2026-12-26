@@ -1,0 +1,346 @@
+diff --git a/README.md b/README.md
+index e5cb96c..3e520b3 100644
+--- a/README.md
++++ b/README.md
+@@ -46,6 +46,22 @@ Open-source firmware for the **ZT703S** and **ZT706S** handheld oscilloscope mul
+ 
+ [Where settings moved](https://github.com/bve/OpenOSC/wiki/Menu-Map#moved-settings) · [Compare stable and pre-release features](https://github.com/bve/OpenOSC/wiki/Releases-and-Versioning)
+ 
++### ZT703S experimental UART transmit over SCPI
++
++This command requires the STM32 version of the ZT703S.
++With the generator off, load a constant nonzero arbitrary table (for example,
++20 identical DAC codes), set `SOUR:ARB:SRAT 115200`, select `SOUR:FUNC ARB`,
++then enable the output with `OUTP ON`. Verify the idle voltage and common
++ground before connecting a compatible receiver. The DAC code sets the HIGH
++level. Connecting or switching the output can itself create an edge.
++
++`SOUR:UART:SEND 48656C6C6F` sends Hello once at 115200 baud, 8N1, LSB first.
++Pass 1 to 64 bytes as unquoted hex pairs without spaces. The output stays
++HIGH after the packet. Check `SOUR:UART:STAT?` for IDLE, BUSY, DONE or ERROR
++and check `SYST:ERR?` for rejected commands. Wait for DONE before sending
++another packet. DONE indicates local completion only. Use `OUTP OFF` to
++release the output. Turning it off during a packet can truncate the packet.
++
+ ## Installation
+ 
+ <a name="how-it-works"></a>
+diff --git a/include/openosc/application/scpi_backend.hpp b/include/openosc/application/scpi_backend.hpp
+index 90bfc98..0cac0dd 100644
+--- a/include/openosc/application/scpi_backend.hpp
++++ b/include/openosc/application/scpi_backend.hpp
+@@ -63,6 +63,10 @@ public:
+     generator::Snapshot generator() const override;
+     bool configureGenerator(const generator::Settings &) override;
+     bool output(bool) override;
++#if OPENOSC_BOARD == 703 && !defined(OPENOSC_GD32H737)
++    int16_t uartSend(const char *) override;
++    const char *uartState() const override;
++#endif
+     int16_t arbitraryBegin(const void *owner, uint32_t bytes) override;
+     void arbitraryByte(const void *owner, uint8_t byte) override;
+     int16_t arbitraryCommit(const void *owner) override;
+diff --git a/include/openosc/generator/output.hpp b/include/openosc/generator/output.hpp
+index 8580d3d..a0cc91c 100644
+--- a/include/openosc/generator/output.hpp
++++ b/include/openosc/generator/output.hpp
+@@ -20,6 +20,10 @@ public:
+     bool enable();
+     void disable();
+     void service();
++#ifndef OPENOSC_GD32H737
++    int16_t uartSend(const char *hex);
++    const char *uartState() const;
++#endif
+     // The calibration reference (GitHub #32) while the output is OFF: `allowed` is the instrument's
+     // policy each pass (DataAccess::referenceAllowed: Scope, nothing stopping or calibrating, the jack
+     // not the DMM serial output's). It runs TIM13 only (no DAC, no BDMA: no bus load) on a lease of the
+@@ -41,12 +45,12 @@ public:
+     bool retime(bool enable) { readClock(); configured_ = false; return !enable || this->enable(); }
+     // A run-mode change: TIM6/TIM13 run from PLL1, so the output stops and retime() plans it again.
+     bool suspendForClock() { const bool held = referenceHeld_; disable(); referenceHeld_ = held; return !enabled_; }
+-    bool clockBusy() const { return false; }
++    bool clockBusy() const { return sending_; }
+     bool offConfirmed() const { return !enabled_; } // The DAC/PWM halted is off.
+     // Started and running: not after a halt that failed (BDMA would not stop: the state is unknown).
+     bool onConfirmed() const { return enabled_ && status_ == DataStatus::Ok; }
+     bool enabled() const { return enabled_; }
+-    bool busy() const { return false; }
++    bool busy() const { return sending_; }
+     bool recovering() const { return false; } // No retries of its own: a start goes through or is refused at once.
+     // BDMA to the DAC shares the AHB with the GPIOD reads: at full speed requests are lost and the
+     // record overruns at no fixed DAC rate (1 kHz fails, 1.5 kHz does not), so capture slows down
+@@ -80,6 +84,11 @@ public:
+ private:
+     void stepSweep();
+     uint32_t sweepLast_ = 0, sweepElapsed_ = 0, sweepShown_ = 0;
++#ifdef OPENOSC_GD32H737
++    static constexpr bool sending_ = false; // PWM only. No UART DMA state on this MCU.
++#else
++    bool sending_ = false, sent_ = false;
++#endif
+     bool readClock();
+     bool replan(const Settings &settings); // configure() without its same-settings shortcut.
+     unsigned playing() const { return enabled_ && !plan_.pwm ? activeBank_ : ArbitraryBanks::None; }
+diff --git a/include/openosc/generator/uart_once.hpp b/include/openosc/generator/uart_once.hpp
+new file mode 100644
+index 0000000..4b2f0b3
+--- /dev/null
++++ b/include/openosc/generator/uart_once.hpp
+@@ -0,0 +1,31 @@
++#pragma once
++#include <cstdint>
++
++namespace openosc::generator {
++// Unquoted hex, two digits per byte. Scratch only: never commit this bank as an AWG.
++inline unsigned uartOnce(const char *hex, uint16_t high, uint16_t (&samples)[1024]) {
++    if (!high || high > 4095 || !*hex) return 0;
++    unsigned n = 0;
++    for (unsigned i = 0; i < 4; ++i) samples[n++] = high;
++    for (unsigned count = 0; *hex; ++count) {
++        if (count == 64) return 0;
++        unsigned byte = 0;
++        for (unsigned digit = 0; digit < 2; ++digit) {
++            const char c = *hex++;
++            byte <<= 4;
++            if (c >= '0' && c <= '9') byte |= c - '0';
++            else if (c >= 'a' && c <= 'f') byte |= c - 'a' + 10;
++            else if (c >= 'A' && c <= 'F') byte |= c - 'A' + 10;
++            else return 0;
++        }
++        samples[n++] = 0;
++        for (unsigned bit = 0; bit < 8; ++bit)
++            samples[n++] = byte & (1U << bit) ? high : 0;
++        samples[n++] = high;
++    }
++    // TC means the final DHR write, not the final analog conversion. The last
++    // stop bit must already have spent a full tick at the pin before TC.
++    for (unsigned i = 0; i < 4; ++i) samples[n++] = high;
++    return n;
++}
++}
+diff --git a/include/openosc/scpi/backend.hpp b/include/openosc/scpi/backend.hpp
+index e079faf..8c2b77f 100644
+--- a/include/openosc/scpi/backend.hpp
++++ b/include/openosc/scpi/backend.hpp
+@@ -144,6 +144,10 @@ public:
+     virtual generator::Snapshot generator() const = 0;
+     virtual bool configureGenerator(const generator::Settings &) = 0;
+     virtual bool output(bool enabled) = 0;
++#if OPENOSC_BOARD == 703 && !defined(OPENOSC_GD32H737)
++    virtual int16_t uartSend(const char *) { return -113; }
++    virtual const char *uartState() const { return "OFF"; }
++#endif
+     // SOURce:ARBitrary (ZT703S AWG, docs/AWG.md): a session's definite block of int16 DAC codes, staged
+     // as it comes (`owner`: the session; one stage at a time on the instrument). begin: 0, BlockSink::
+     // Wait (this session's earlier block is not taken yet) or the error (-200 another session's or
+diff --git a/src/application/remote/backend.cpp b/src/application/remote/backend.cpp
+index 0da9460..04b9568 100644
+--- a/src/application/remote/backend.cpp
++++ b/src/application/remote/backend.cpp
+@@ -212,6 +212,14 @@ uint32_t InstrumentBackend::operationTimeoutMs() const {
+ }
+ DataStatus InstrumentBackend::operationStatus() const { return application_.data_.dmmCommandStatus(); }
+ generator::Snapshot InstrumentBackend::generator() const { return application_.data_.generator().snapshot(); }
++#if OPENOSC_BOARD == 703 && !defined(OPENOSC_GD32H737)
++int16_t InstrumentBackend::uartSend(const char *hex) {
++    auto &a = application_;
++    if (a.bodeOwns() || a.data_.zeroBusy()) return -221;
++    return a.data_.generator().uartSend(hex);
++}
++const char *InstrumentBackend::uartState() const { return application_.data_.generator().uartState(); }
++#endif
+ bool InstrumentBackend::configureGenerator(const generator::Settings &s) {
+     return !application_.bodeOwns() && application_.applyGenerator(s,Board::milliseconds());
+ }
+diff --git a/src/generator/output.cpp b/src/generator/output.cpp
+index 31ce153..4ff5446 100644
+--- a/src/generator/output.cpp
++++ b/src/generator/output.cpp
+@@ -2,10 +2,21 @@
+ #include <cmath>
+ #include "openosc/platform/board.hpp"
+ #include "openosc/platform/interrupts.hpp"
++#include "openosc/generator/uart_once.hpp"
+ 
+ namespace openosc::generator {
+ namespace {
+ alignas(32) uint16_t tables[2][1024] __attribute__((section(".generator")));
++#ifndef OPENOSC_GD32H737
++// BDMA2 channel 0 is exclusively leased by this generator. Keep TC latched
++// for service(). No circular reload, even if this interrupt is delayed.
++void uartEnd() {
++    TIM6->CR1 &= ~TIM_CR1_CEN;
++    BDMA2_Channel0->CCR &= ~(BDMA_CCR_TCIE | BDMA_CCR_TEIE);
++    NVIC_DisableIRQ(BDMA2_Channel0_IRQn);
++    __DSB();
++}
++#endif
+ // The jack's PWM timer on PA6: the user's square output and the calibration reference, one setup.
+ // Both are 16-bit APB1 timers with the same CR1, CCMR1, CCER and CCR1 fields.
+ #ifdef OPENOSC_GD32H737
+@@ -81,6 +92,7 @@ bool Output::readClock() {
+ }
+ Output::Output(PeripheralResources &resources) : resources_(resources), banks_(tables) {}
+ bool Output::configure(const Settings &settings) {
++    if (sending_) return false;
+     if (readClock()) configured_ = false; // Planned at another clock: not the same any more.
+     // Editing an inactive section must not interrupt the DAC or restart a sweep.
+     if (configured_ && settings.valid() && settings_.sameWave(settings) && settings_.program.sameOutput(settings.program)) {
+@@ -139,6 +151,10 @@ bool Output::replan(const Settings &settings) {
+     return true;
+ }
+ bool Output::halt() {
++#ifndef OPENOSC_GD32H737
++    if (sending_) Interrupts::detach(BDMA2_Channel0_IRQn);
++    sending_ = sent_ = false;
++#endif
+     stopPwm();
+     if (DacStream && !stopStream()) {
+         status_ = DataStatus::HardwareError;
+@@ -237,6 +253,7 @@ bool Output::enable() {
+     return false;
+ }
+ ArbitraryBanks::Stage Output::beginArbitrary(const void *owner, ArbitraryBanks::Table *scratch) {
++    if (sending_) return ArbitraryBanks::Stage::Busy;
+     const auto stage = banks_.begin(owner, activeBank_, playing(), scratch);
+     // The table kept for a later ON of another shape may be the stage's bank: built again then.
+     if (stage == ArbitraryBanks::Stage::Ready && banks_.staged() == activeBank_) configured_ = false;
+@@ -352,11 +369,71 @@ void Output::stepSweep() {
+     }
+ }
+ 
++#ifndef OPENOSC_GD32H737
++const char *Output::uartState() const {
++    if (status_ == DataStatus::HardwareError) return "ERROR";
++    if (sending_) return "BUSY";
++    return sent_ ? "DONE" : "IDLE";
++}
++
++int16_t Output::uartSend(const char *hex) {
++    // Arm explicitly with a constant, nonzero AWG at one sample per bit.
++    // Neither OUTP ON nor a clock change can replay the scratch bank.
++    if (!onConfirmed() || sending_ || !settings_.arbitrary() || !banks_.loaded() ||
++        banks_.staged() != ArbitraryBanks::None || settings_.arbitrarySamplesPerSecond != 115200)
++        return -221;
++    const auto *idle = banks_.samples();
++    for (unsigned i = 1; i < banks_.points(); ++i)
++        if (idle[i] != idle[0]) return -221;
++    if (!idle[0]) return -221;
++    auto &burst = tables[banks_.bank() ^ 1U];
++    const auto count = uartOnce(hex, idle[0], burst);
++    if (!count) return -224;
++    if ((BDMA2->ISR & BDMA_FLAG_TE0) || (DAC2->SR & DAC_SR_DMAUDR1)) return -240;
++
++    // Keep DAC2 enabled at HIGH. TIM6 and DMAMUX were set up by apply().
++    TIM6->CR1 &= ~TIM_CR1_CEN;
++    BDMA2_Channel0->CCR &= ~BDMA_CCR_EN;
++    for (unsigned i = 0; (BDMA2_Channel0->CCR & BDMA_CCR_EN) && i < 10000; ++i)
++        __NOP();
++    if (BDMA2_Channel0->CCR & BDMA_CCR_EN) {
++        status_ = DataStatus::HardwareError;
++        return -240;
++    }
++    BDMA2->IFCR = BDMA_FLAG_GL0;
++    TIM6->CNT = 0;
++    DAC2->DHR12R1 = idle[0];
++    BDMA2_Channel0->CM0AR = uint32_t(reinterpret_cast<uintptr_t>(burst));
++    BDMA2_Channel0->CNDTR = count;
++    BDMA2_Channel0->CCR = BDMA_CCR_DIR | BDMA_CCR_MINC | BDMA_CCR_PSIZE_0 |
++                          BDMA_CCR_MSIZE_0 | BDMA_CCR_TCIE | BDMA_CCR_TEIE;
++    if (!Interrupts::attach(BDMA2_Channel0_IRQn, uartEnd, 1)) {
++        status_ = DataStatus::HardwareError;
++        return -240;
++    }
++    sent_ = false;
++    sending_ = true;
++    __DMB();
++    BDMA2_Channel0->CCR |= BDMA_CCR_EN;
++    TIM6->CR1 |= TIM_CR1_CEN;
++    return 0;
++}
++
++#endif
++
+ // A DAC underrun stops the DMA requests for good (the stream must be set up again), a BDMA transfer
+ // error stops the channel: the output is halted, OFF, HardwareError, and the stop counted once
+ // (faults(): the UI's toast, SCPI's -240). Never restarted here: the same rate would underrun again,
+ // and the reference neither (referenceHeld_) until the user's explicit OFF.
+ void Output::service() {
++#ifndef OPENOSC_GD32H737
++    if (sending_ && (BDMA2->ISR & BDMA_FLAG_TC0)) {
++        uartEnd();
++        Interrupts::detach(BDMA2_Channel0_IRQn);
++        sending_ = false;
++        sent_ = true;
++    }
++#endif
+     if (DacStream && enabled_ && !plan_.pwm && ((BDMA2->ISR & BDMA_FLAG_TE0) || (DAC2->SR & DAC_SR_DMAUDR1))) {
+         const auto fault = (BDMA2->ISR & BDMA_FLAG_TE0) ? OutputFault::Transfer : OutputFault::Underrun;
+         if (!halt())
+diff --git a/src/scpi/generator.cpp b/src/scpi/generator.cpp
+index 646df6c..7fde897 100644
+--- a/src/scpi/generator.cpp
++++ b/src/scpi/generator.cpp
+@@ -7,6 +7,19 @@
+ namespace openosc::scpi {
+ static_assert(generator::ModuleLink::ExchangeMs < Engine::GeneratorMs, "A module exchange ends before the SCPI wait");
+ bool Engine::generatorCommand(const Command &c) {
++#if OPENOSC_BOARD == 703 && !defined(OPENOSC_GD32H737)
++    if (Header::matches(c.header, "SOURce:UART:SEND")) {
++        if (c.query) error(-113, true);
++        else if (!*c.argument) error(-109);
++        else if (const int16_t e = backend_.uartSend(c.argument)) error(e);
++        return true;
++    }
++    if (Header::matches(c.header, "SOURce:UART:STATe")) {
++        if (c.query) reply("%s", backend_.uartState());
++        else error(-113);
++        return true;
++    }
++#endif
+     if (arbitraryCommand(c)) return true;
+     const auto match = [&](const char *pattern) { return Header::matches(c.header, pattern); };
+     if (match("SOURce:FUNCtion:MODE")) {
+diff --git a/test/test_uart_once/test_uart_once.cpp b/test/test_uart_once/test_uart_once.cpp
+new file mode 100644
+index 0000000..8d4c80f
+--- /dev/null
++++ b/test/test_uart_once/test_uart_once.cpp
+@@ -0,0 +1,36 @@
++#include "openosc/generator/uart_once.hpp"
++#include <unity.h>
++
++using namespace openosc::generator;
++void setUp() {}
++void tearDown() {}
++
++void framing() {
++    uint16_t samples[1024]{};
++    const unsigned n = uartOnce("00ffA5", 3000, samples);
++    TEST_ASSERT_EQUAL_UINT(38, n);
++    for (unsigned i = 0; i < n; ++i) {
++        const char *bits = "11110000000001011111111101010010111111";
++        TEST_ASSERT_EQUAL_UINT16(bits[i] == '1' ? 3000 : 0, samples[i]);
++    }
++}
++void boundaries() {
++    uint16_t samples[1024]{};
++    char hex[131];
++    for (auto &c : hex) c = '5';
++    hex[130] = 0;
++    TEST_ASSERT_FALSE(uartOnce(hex, 4095, samples));
++    hex[128] = 0;
++    TEST_ASSERT_EQUAL_UINT(648, uartOnce(hex, 4095, samples));
++    TEST_ASSERT_FALSE(uartOnce("", 1, samples));
++    TEST_ASSERT_FALSE(uartOnce("1", 1, samples));
++    TEST_ASSERT_FALSE(uartOnce("FX", 1, samples));
++    TEST_ASSERT_FALSE(uartOnce("00", 0, samples));
++    TEST_ASSERT_FALSE(uartOnce("00", 4096, samples));
++}
++int main() {
++    UNITY_BEGIN();
++    RUN_TEST(framing);
++    RUN_TEST(boundaries);
++    return UNITY_END();
++}

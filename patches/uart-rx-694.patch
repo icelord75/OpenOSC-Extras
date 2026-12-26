@@ -1,0 +1,371 @@
+diff --git a/README.md b/README.md
+index e5cb96c..a3a7af3 100644
+--- a/README.md
++++ b/README.md
+@@ -42,7 +42,7 @@ Open-source firmware for the **ZT703S** and **ZT706S** handheld oscilloscope mul
+ | [Protocol decoders](https://github.com/bve/OpenOSC/wiki/Protocol-Decoders) | Inspect buses including UART, CAN FD, I²C, I3C, SMBus, SWD and cJTAG. Export events to CSV. |
+ | [Multimeter](https://github.com/bve/OpenOSC/wiki/Multimeter) | Measure temperature, charge and 4–20 mA loops. [Check parts against limits](docs/DMM_QC_CHECK.md), record readings and review sessions on the device. |
+ | [Signal generator](https://github.com/bve/OpenOSC/wiki/Signal-Generator) | Generate standard waveforms, play a custom sample table or [clone a signal from Scope](docs/WAVEFORM_CLONE.md). |
+-| [Remote control](https://github.com/bve/OpenOSC/wiki/USB-and-Remote-Mode) | Use [SCPI](https://github.com/bve/OpenOSC/wiki/SCPI-Reference) and [client apps](https://github.com/bve/OpenOSC/wiki/Third-Party-Applications) over USB or an optional [ESP32-C3 or ESP32-S3](https://github.com/bve/OpenOSC/wiki/Mod-ESP32-C3-Wireless-Module). |
++| [Remote control](https://github.com/bve/OpenOSC/wiki/USB-and-Remote-Mode) | Use [SCPI](https://github.com/bve/OpenOSC/wiki/SCPI-Reference) and [client apps](https://github.com/bve/OpenOSC/wiki/Third-Party-Applications) over USB or an optional [ESP32-C3 or ESP32-S3](https://github.com/bve/OpenOSC/wiki/Mod-ESP32-C3-Wireless-Module). See [experimental ZT703S UART RX](UART_RX.md). |
+ 
+ [Where settings moved](https://github.com/bve/OpenOSC/wiki/Menu-Map#moved-settings) · [Compare stable and pre-release features](https://github.com/bve/OpenOSC/wiki/Releases-and-Versioning)
+ 
+diff --git a/UART_RX.md b/UART_RX.md
+new file mode 100644
+index 0000000..ac4bb69
+--- /dev/null
++++ b/UART_RX.md
+@@ -0,0 +1,26 @@
++# Experimental ZT703S UART reception over SCPI
++
++This mode requires the STM32 version of the ZT703S. The GD32H737 capture layout is unsupported.
++
++Use CH1 with DC coupling, interleave off, Edge on CH1, Auto sweep and Roll enabled at
++200 ms/div. Set the trigger level between the low and high voltages (for example,
++1.65 V for a 3.3 V signal). Start acquisition and let it settle. Keep the scope
++settings unchanged during reception. The live waveform stops updating while RX owns
++the Roll DMA ring and history memory.
++
++1. Send `UART:RX:START 115200` (8N1, idle high). Check `SYST:ERR?` and confirm
++   active status before sending data. A busy Roll snapshot can return -221.
++   Only retry a rejected start after checking that RX is inactive.
++2. Poll `UART:RX:READ?` for a definite-length binary block of 0–300 bytes.
++   Drain it frequently. Each read removes those bytes. `UART:RX:COUNT?` returns
++   the queued byte count. Block boundaries have no framing significance.
++3. Read `UART:RX:STAT?` before stopping. The eight comma-separated fields are
++   active, queued bytes, valid frames including FIFO drops, framing errors, FIFO
++   drops in bytes, skipped DMA samples, peak sample backlog and fault flag.
++4. Drain the last bytes and send `UART:RX:STOP` to discard the queue and release
++   Roll memory. Verify inactive status. After a disconnect, check status and stop
++   any outstanding session before changing the acquisition settings.
++
++The 65,536-sample ring at 1 MS/s covers about 65 ms of foreground latency.
++The 65,536-byte FIFO can hold about 5.69 seconds at full wire rate. Check the
++error counters and verify the payload independently when integrity matters.
+diff --git a/include/openosc/acquisition/uart_rx.hpp b/include/openosc/acquisition/uart_rx.hpp
+new file mode 100644
+index 0000000..7d34faf
+--- /dev/null
++++ b/include/openosc/acquisition/uart_rx.hpp
+@@ -0,0 +1,51 @@
++#pragma once
++#include <cstdint>
++namespace openosc {
++struct UartRx {
++    // Borrow the roll history only while the capture owns it.
++    static constexpr unsigned Capacity = 65536;
++    uint8_t *fifo = nullptr;
++    unsigned head = 0, queued = 0, received = 0, framing = 0, overflow = 0;
++    unsigned lostSamples = 0, peak = 0, fault = 0;
++    unsigned phase = 0, center = 0, bit = 0;
++    uint8_t byte = 0;
++    bool high = false;
++    void begin(uint8_t *memory) { *this = {}; fifo = memory; }
++    void end(bool failed) { fifo = nullptr; queued = 0; fault |= failed; }
++    void gap(unsigned samples) { lostSamples += samples; high = false; center = 0; }
++    void sample(bool level) {
++        if (!center) {
++            if (high && !level) {
++                phase = 0;
++                center = 500000;
++                bit = byte = 0;
++            }
++            high = level;
++            return;
++        }
++        phase += 115200;
++        if (phase < center) return;
++        if (bit == 0 && level) { center = 0; high = true; return; }
++        if (bit == 9) {
++            center = 0;
++            high = level;
++            if (!level) { ++framing; return; }
++            ++received;
++            if (queued == Capacity) { ++overflow; return; }
++            fifo[(head + queued++) % Capacity] = byte;
++            return;
++        }
++        if (bit && level) byte |= 1u << (bit - 1);
++        ++bit;
++        center += 1000000;
++    }
++    unsigned read(uint8_t *out, unsigned limit) {
++        unsigned n = 0;
++        while (queued && n < limit) {
++            out[n++] = fifo[head++ % Capacity];
++            --queued;
++        }
++        return n;
++    }
++};
++}
+diff --git a/include/openosc/application/scpi_backend.hpp b/include/openosc/application/scpi_backend.hpp
+index 90bfc98..f7488f3 100644
+--- a/include/openosc/application/scpi_backend.hpp
++++ b/include/openosc/application/scpi_backend.hpp
+@@ -59,6 +59,10 @@ public:
+     bool pressKey(uint32_t key, uint32_t ms) override;
+     bool busy() const override;
+     uint32_t operationTimeoutMs() const override;
++#if OPENOSC_BOARD == 703 && !defined(OPENOSC_GD32H737)
++    UartRx *uartRx() override;
++    bool uartReceive(bool) override;
++#endif
+     DataStatus operationStatus() const override;
+     generator::Snapshot generator() const override;
+     bool configureGenerator(const generator::Settings &) override;
+diff --git a/include/openosc/instrument/data_access.hpp b/include/openosc/instrument/data_access.hpp
+index ba50063..a22d230 100644
+--- a/include/openosc/instrument/data_access.hpp
++++ b/include/openosc/instrument/data_access.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "openosc/acquisition/uart_rx.hpp"
+ #include "openosc/instrument/frame_hosts.hpp"
+ #include "openosc/acquisition/analysis.hpp"
+ #include "openosc/acquisition/trigger_level.hpp"
+@@ -45,6 +46,10 @@
+ namespace openosc {
+ class DataAccess : private calibration::ZeroInstrument, private generator::BusClient, private StorageAdmission::Capture {
+   public:
++#if OPENOSC_BOARD == 703 && !defined(OPENOSC_GD32H737)
++    UartRx rx;
++    bool uartReceive(bool start);
++#endif
+     explicit DataAccess(Filesystem &fs);
+     ~DataAccess() { StorageAdmission::detach(this); }
+     DataAccess(const DataAccess &) = delete;
+diff --git a/include/openosc/scpi/backend.hpp b/include/openosc/scpi/backend.hpp
+index e079faf..ecd208c 100644
+--- a/include/openosc/scpi/backend.hpp
++++ b/include/openosc/scpi/backend.hpp
+@@ -1,4 +1,7 @@
+ #pragma once
++#if OPENOSC_BOARD == 703 && !defined(OPENOSC_GD32H737)
++#include "openosc/acquisition/uart_rx.hpp"
++#endif
+ #include "openosc/acquisition/request.hpp"
+ #include "openosc/acquisition/counter_window.hpp"
+ #include "openosc/acquisition/progress.hpp"
+@@ -140,6 +143,10 @@ public:
+     virtual bool pressKey(uint32_t, uint32_t) { return false; }
+     virtual bool busy() const = 0;
+     virtual uint32_t operationTimeoutMs() const { return 10000; }
++#if OPENOSC_BOARD == 703 && !defined(OPENOSC_GD32H737)
++    virtual UartRx *uartRx() { return nullptr; }
++    virtual bool uartReceive(bool) { return false; }
++#endif
+     virtual DataStatus operationStatus() const = 0;
+     virtual generator::Snapshot generator() const = 0;
+     virtual bool configureGenerator(const generator::Settings &) = 0;
+diff --git a/src/application/remote/backend.cpp b/src/application/remote/backend.cpp
+index 0da9460..10a5d74 100644
+--- a/src/application/remote/backend.cpp
++++ b/src/application/remote/backend.cpp
+@@ -210,6 +210,13 @@ uint32_t InstrumentBackend::operationTimeoutMs() const {
+     if (InputService::injecting()) return KeyMaxMs + 2000; // The longest SYSTem:KEY hold, and a packet.
+     return 10000;
+ }
++#if OPENOSC_BOARD == 703 && !defined(OPENOSC_GD32H737)
++UartRx *InstrumentBackend::uartRx() { return &application_.data_.rx; }
++bool InstrumentBackend::uartReceive(bool start) {
++    if (start && application_.bodeOwns()) return false;
++    return application_.data_.uartReceive(start);
++}
++#endif
+ DataStatus InstrumentBackend::operationStatus() const { return application_.data_.dmmCommandStatus(); }
+ generator::Snapshot InstrumentBackend::generator() const { return application_.data_.generator().snapshot(); }
+ bool InstrumentBackend::configureGenerator(const generator::Settings &s) {
+diff --git a/src/instrument/rolling.cpp b/src/instrument/rolling.cpp
+index 08ca31d..c21d913 100644
+--- a/src/instrument/rolling.cpp
++++ b/src/instrument/rolling.cpp
+@@ -2,7 +2,59 @@
+ #include "openosc/acquisition/rolling_progress.hpp"
+ 
+ namespace openosc {
++#if OPENOSC_BOARD == 703 && !defined(OPENOSC_GD32H737)
++bool DataAccess::uartReceive(bool start) {
++    if (!start) {
++        if (!rx.fifo) return true;
++        if (!capture_.stop(false)) return false;
++        rx.end(false);
++        rollingActive_ = false;
++        releaseCaptureRegion();
++        return true;
++    }
++    if (rx.fifo || !request_.rolling() || !request_.frontend.enabled[0] ||
++        interleaving(request_) || !rollingActive_ || scopeHeld_ || holdPending_ ||
++        zeroBusy() || recorder_.busy() || internalCapture() || store_.busy() ||
++        capture_.state() != scope::FrameMailbox::State::Capturing || !stopCapture(false)) return false;
++    rollingActive_ = false;
++    rx.begin(reinterpret_cast<uint8_t *>(scope::AcquisitionArena::rollHistory()));
++    if (!startCapture()) { rx.end(true); return false; }
++    if (capture_.metadata().samplesPerSecond.value() != 1000000) {
++        stopCapture(false);
++        return false;
++    }
++    return true;
++}
++#endif
+ void DataAccess::serviceRolling(uint32_t now) {
++#if OPENOSC_BOARD == 703 && !defined(OPENOSC_GD32H737)
++    if (rx.fifo) {
++        if (!captureRegion_ || capture_.state() != scope::FrameMailbox::State::Capturing) {
++            rx.end(true);
++            return;
++        }
++        const auto end = capture_.rollingAvailable();
++        if (end <= rollingConsumed_) return;
++        constexpr unsigned size = scope::AcquisitionArena::RollRingPoints;
++        const auto lag = end - rollingConsumed_;
++        if (lag > rx.peak) rx.peak = unsigned(lag);
++        if (lag > size - 512) {
++            rx.gap(unsigned(lag - (size - 512)));
++            rollingConsumed_ = end - (size - 512);
++        }
++        scope::CaptureBuffer ring;
++        scope::AcquisitionArena::roll(ring, false);
++        const auto first = rollingConsumed_;
++        const int threshold = request_.trigger.level;
++        for (unsigned n = unsigned(end - first), i = unsigned(first); n; --n, ++i) {
++            const int8_t code = int8_t(ring.lanes[i & 3][(i % size) >> 2]);
++            rx.sample(code >= threshold);
++        }
++        rollingConsumed_ = end;
++        if (capture_.rollingAvailable() - first >= size) rx.fault = 1;
++        return;
++    }
++#endif
+     if (!rollingActive_ || !active_ || stopping_ || scopeHeld_ ||
+         !scopeEnabled() || captureFailed_ || store_.busy()) return;
+     auto metadata=capture_.metadata();
+diff --git a/src/instrument/scope_capture.cpp b/src/instrument/scope_capture.cpp
+index 7dff51a..031a5b6 100644
+--- a/src/instrument/scope_capture.cpp
++++ b/src/instrument/scope_capture.cpp
+@@ -153,6 +153,14 @@ uint32_t DataAccess::captureRateLimit(bool interleaved) const {
+ // The limit is in DMA transfers. The paired layout needs full-rate memory, carries two CH1 points
+ // per transfer and expresses its plan and headroom in points, in groups of eight.
+ bool DataAccess::samplePlan(scope::SamplePlan &plan, const scope::CaptureBuffer &buffer, bool rolling) const {
++#if OPENOSC_BOARD == 703 && !defined(OPENOSC_GD32H737)
++    if (rx.fifo) {
++        if (!rolling || buffer.layout() != scope::Layout::FourBanks) return false;
++        plan.count = scope::AcquisitionArena::RollWindow;
++        plan.rate = {1000000, 1};
++        return true;
++    }
++#endif
+     const uint32_t perTransfer=buffer.pointsPerTransfer();
+     const bool full=scope::AcquisitionArena::fullRate(buffer);
+     if (perTransfer>1 && !full) return false;
+@@ -501,6 +509,9 @@ bool DataAccess::companionWindow(bool stopping, bool starved) {
+ // back to the arena. A region is held only while the capture mailbox is Capturing or Ready.
+ void DataAccess::releaseCaptureRegion() {
+     if (captureRegion_ && capture_.state() == scope::FrameMailbox::State::Idle) {
++#if OPENOSC_BOARD == 703 && !defined(OPENOSC_GD32H737)
++        if (rx.fifo) rx.end(true);
++#endif
+         arena_.release(captureRegion_);
+         captureRegion_ = 0;
+     }
+@@ -615,6 +626,9 @@ bool DataAccess::startCapture() {
+     if (rolling) metadata.samples=metadata.ring=buffer.ringPoints(); // Roll runs the DMA ring continuously.
+     metadata.samplesPerSecond = plan.rate;
+     metadata.timebaseNs = request_.timebaseNs;
++#if OPENOSC_BOARD == 703 && !defined(OPENOSC_GD32H737)
++    if (rx.fifo) metadata.timebaseNs = 2000000;
++#endif
+     // The budget the user's record was planned for: the status bar names it, never the request staged
+     // later. Roll and internal captures (zero calibration, AutoSetup trials) name only what they hold.
+     static_assert(scope::RecordBudget::Minimum % 1024 == 0 && scope::RecordBudget::Maximum / 1024 <= UINT16_MAX);
+diff --git a/src/scpi/engine.cpp b/src/scpi/engine.cpp
+index 7cccea5..32a3cf3 100644
+--- a/src/scpi/engine.cpp
++++ b/src/scpi/engine.cpp
+@@ -274,6 +274,36 @@ void Engine::dispatch(const Command &c) {
+                                Header::matches(c.header, "SYSTem:CALibration:GAIN") ||
+                                Header::matches(c.header, "DECode:LIN:LENGth");
+     if (c.query && *c.argument && !queryArgument && !menuQuery(c.header)) { error(-108,true); return; }
++#if OPENOSC_BOARD == 703 && !defined(OPENOSC_GD32H737)
++    if (auto *rx = backend_.uartRx()) {
++        const bool start = Header::matches(c.header, "UART:RX:START");
++        if (start || Header::matches(c.header, "UART:RX:STOP")) {
++            if (c.query) error(-113, true);
++            else if (std::strcmp(c.argument, start ? "115200" : "")) error(-222);
++            else if (!backend_.uartReceive(start)) error(-221);
++            return;
++        }
++        if (c.query && Header::matches(c.header, "UART:RX:STATus")) {
++            reply("%u,%u,%u,%u,%u,%u,%u,%u", unsigned(rx->fifo != nullptr), rx->queued,
++                  rx->received, rx->framing, rx->overflow, rx->lostSamples, rx->peak, rx->fault);
++            return;
++        }
++        if (c.query && Header::matches(c.header, "UART:RX:COUNT")) {
++            reply("%u", rx->queued);
++            return;
++        }
++        if (c.query && Header::matches(c.header, "UART:RX:READ")) {
++            if (!rx->fifo) { error(-221, true); return; }
++            reply("#3000");
++            const unsigned n = rx->read(reinterpret_cast<uint8_t *>(response_ + 5), 300);
++            response_[2] = '0' + n / 100;
++            response_[3] = '0' + n / 10 % 10;
++            response_[4] = '0' + n % 10;
++            responseSize_ = n + 5;
++            return;
++        }
++    }
++#endif
+     if (common(c) || systemCommand(c) || uploadCommand(c) || generatorCommand(c) || decodeCommand(c) ||
+         analysisDataCommand(c) || menuCommand(c)) return;
+     if (meterPrefixed(c)) return;
+diff --git a/test/test_uart_rx/test_rx.cpp b/test/test_uart_rx/test_rx.cpp
+new file mode 100644
+index 0000000..068d03d
+--- /dev/null
++++ b/test/test_uart_rx/test_rx.cpp
+@@ -0,0 +1,42 @@
++#include "openosc/acquisition/uart_rx.hpp"
++#include <unity.h>
++using namespace openosc;
++void setUp() {}
++void tearDown() {}
++static uint8_t memory[65536];
++void stream() {
++    UartRx rx;
++    rx.begin(memory);
++    rx.sample(true);
++    for (unsigned i=0; uint64_t(i)*1152u<65537ull*100000u; ++i) {
++        unsigned bit = uint64_t(i)*1152u/10000;
++        unsigned frame = bit/10;
++        if (frame>=65537) break;
++        unsigned pos = bit%10;
++        rx.sample(pos==9 || (pos && ((frame >> (pos-1)) & 1)));
++    }
++    TEST_ASSERT_EQUAL_UINT(65537,rx.received);
++    TEST_ASSERT_EQUAL_UINT(1,rx.overflow);
++    for (unsigned i=0;i<65536;i++) {
++        uint8_t b;
++        TEST_ASSERT_EQUAL_UINT(1,rx.read(&b,1));
++        TEST_ASSERT_EQUAL_UINT8(i&255,b);
++    }
++}
++void fault() {
++    UartRx rx;
++    rx.begin(memory);
++    rx.sample(true);
++    for (int i=0;i<120;i++) rx.sample(false);
++    TEST_ASSERT_EQUAL_UINT(1,rx.framing);
++    rx.gap(15);
++    rx.end(true);
++    TEST_ASSERT_EQUAL_UINT(15,rx.lostSamples);
++    TEST_ASSERT_TRUE(rx.fault);
++}
++int main() {
++    UNITY_BEGIN();
++    RUN_TEST(stream);
++    RUN_TEST(fault);
++    return UNITY_END();
++}
