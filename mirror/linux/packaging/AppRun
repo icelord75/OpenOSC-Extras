@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+root=$(dirname "$(readlink -f "$0")")/usr
+export LD_LIBRARY_PATH="$root/lib"
+export QT_PLUGIN_PATH="$root/plugins"
+export QT_QPA_PLATFORM_PLUGIN_PATH="$root/plugins/platforms"
+unset PYTHONPATH PYTHONHOME QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE
+exec "$root/bin/python3.14" -I -B -S "$root/bin/mirror.py" "$@"

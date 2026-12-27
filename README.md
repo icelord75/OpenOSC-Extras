@@ -2,6 +2,18 @@
 
 Independent firmware and patches for the **ZOYI ZT703S** · [OpenOSC upstream](https://github.com/bve/OpenOSC) · [Source fork](https://github.com/icelord75/OpenOSC) · [Patch guide](patches/README.md)
 
+## [OpenOSC Mirror 0.1](mirror/README.md)
+
+Show the ZT703S display on a bigger screen while keeping the physical controls. Includes borderless mode, 4:3 scaling and PNG capture.
+
+**[Windows x64 and Linux downloads](https://github.com/icelord75/OpenOSC-Extras/releases/tag/mirror-v0.1)** · [Setup and screenshots](mirror/README.md)
+
+Windows testing used Wine with a real ZT703S. Native Windows testing is pending. Stop USB-UART Bridge before starting Mirror.
+
+| Scope · Linux | DMM · Windows EXE under Wine |
+|:---:|:---:|
+| ![Scope mirrored over USB](images/mirror-scope.png) | ![DMM mirrored over USB](images/mirror-dmm.png) |
+
 ## USB–UART Bridge R2
 
 Plug the ZT703S into your laptop, open a serial terminal and talk to a board. Watch commands and replies in separate panes on the instrument. Press **Hold** to scroll back while traffic keeps flowing.

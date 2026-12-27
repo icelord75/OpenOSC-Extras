@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=OpenOSC Mirror
+Comment=Show the ZT703S display over USB
+Icon=openosc-mirror
+Exec=openosc-mirror
+Terminal=false
+Categories=Utility;Electronics;
