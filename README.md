@@ -6,7 +6,7 @@ Independent firmware and patches for the **ZOYI ZT703S** · [OpenOSC upstream](h
 
 Show the ZT703S display on a bigger screen while keeping the physical controls. Includes borderless mode, 4:3 scaling and PNG capture.
 
-**[Windows x64 and Linux downloads](https://github.com/icelord75/OpenOSC-Extras/releases/tag/mirror-v0.1)** · [Setup and screenshots](mirror/README.md)
+**[Windows x64 and Linux downloads](https://github.com/icelord75/OpenOSC-Extras/releases/tag/mirror-v0.1)** · [Setup and screenshots](mirror/README.md) · [OpenOSC Wiki · Third Party Applications](https://github.com/bve/OpenOSC/wiki/Third-Party-Applications#live-control-and-logging)
 
 Windows testing used Wine with a real ZT703S. Native Windows testing is pending. Stop USB-UART Bridge before starting Mirror.
 
